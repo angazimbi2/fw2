@@ -2454,24 +2454,113 @@ function shortDate(d){
   return dt.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 }
 
-function renderGraphs(){
-  var profitByTank = computeProfitByTank();
-  if (!profitByTank.grandTotal) {
-    return '<div class="card" style="text-align:center;padding:30px">' + icon('bars',26,C.tank) +
-      '<div class="serif" style="font-size:17px;font-weight:600;margin:8px 0 4px">No income to graph yet</div>' +
-      '<div style="font-size:13px;color:'+C.inkSoft+'">Record collections in the Log tab to see each tank\'s share of income.</div></div>';
-  }
-  var items = profitByTank.rows.map(function(row,idx){
-    return { label: row.tank.name, value: row.profit, color: PALETTE[idx % PALETTE.length] };
+// ---------- Orders vs collections: one grid per month ----------
+// One vertical bar per operational water point, each with boxed day numbers 1-31 running
+// top to bottom. Yellow = refill (order) made, collection still outstanding; blue = that
+// refill's collection is now complete; purple = the day the collection was completed.
+var GRAPH_COLORS = { pending: '#F5C518', done: '#2454E0', paid: '#7C3AED' };
+function graphDay(d){ return String(d || '').slice(0, 10); }
+function graphMonthKeys(){
+  var cur = todayISO().slice(0, 7), min = cur;
+  state.refills.concat(state.collections).forEach(function(x){
+    var k = graphDay(x.date).slice(0, 7);
+    if (/^\d{4}-\d{2}$/.test(k) && k < min) min = k;
   });
-  var svg = pieChartSVG(items, 220);
-  var legend = pieLegendHtml(items);
-
+  var out = [], y = +min.slice(0, 4), m = +min.slice(5, 7);
+  while (true) {
+    var k2 = y + '-' + (m < 10 ? '0' : '') + m;
+    if (k2 > cur) break;
+    out.push(k2); m++; if (m > 12) { m = 1; y++; }
+  }
+  return out;
+}
+// A tank is shown in a month once it has any recorded activity on or before that month's end
+// (the current month always shows every tank, so a brand-new tank appears straight away).
+function graphTankActive(t, mk){
+  if (mk >= todayISO().slice(0, 7)) return true;
+  var first = null;
+  [state.refills, state.collections, state.readings].forEach(function(list){
+    list.forEach(function(x){
+      if (x.tankId !== t.id) return;
+      var d = graphDay(x.date);
+      if (d && (first === null || d < first)) first = d;
+    });
+  });
+  return first !== null && first.slice(0, 7) <= mk;
+}
+function graphTankMonth(t, mk){
+  var days = {}, stats = { refills: 0, pending: 0, done: 0 }, byCycle = {}, paidOn = {};
+  state.collections.forEach(function(c){ if (c.tankId === t.id) (byCycle[c.cycle] = byCycle[c.cycle] || []).push(c); });
+  Object.keys(byCycle).forEach(function(k){
+    var list = byCycle[k].slice().sort(function(a, b){ return graphDay(a.date) < graphDay(b.date) ? -1 : 1; });
+    var sum = 0, doneDate = null;
+    list.forEach(function(c){ sum += c.amount; if (doneDate === null && sum >= COLLECTION_TARGET) doneDate = graphDay(c.date); });
+    paidOn[k] = doneDate;
+    if (doneDate && doneDate.slice(0, 7) === mk) {
+      var pd = +doneDate.slice(8, 10);
+      days[pd] = days[pd] || {};
+      days[pd].paid = 'Collection completed · ' + cycleCode(t, +k);
+    }
+  });
+  state.refills.forEach(function(r){
+    if (r.tankId !== t.id) return;
+    var d = graphDay(r.date);
+    if (d.slice(0, 7) !== mk) return;
+    var dd = +d.slice(8, 10), cell = days[dd] = days[dd] || {};
+    var income = isIncomeTank(t), got = paidOn[r.cycle];
+    cell.refill = !income ? 'none' : (got ? 'done' : 'pending');
+    cell.refillTip = 'Refill · ' + cycleCode(t, r.cycle) + (!income ? ' · refill-only tank' : got ? ' · collected ' + got : ' · awaiting collection');
+    stats.refills++;
+    if (cell.refill === 'pending') stats.pending++; else if (cell.refill === 'done') stats.done++;
+  });
+  return { days: days, stats: stats };
+}
+function graphSwatch(color, label){
+  return '<span style="display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:'+C.inkSoft+'"><span style="width:14px;height:14px;border-radius:4px;background:'+color+';display:inline-block"></span>'+label+'</span>';
+}
+function renderGraphs(){
+  var keys = graphMonthKeys(), cur = todayISO().slice(0, 7);
+  if (!ui.graphMonth || keys.indexOf(ui.graphMonth) === -1) ui.graphMonth = cur;
+  var mk = ui.graphMonth, idx = keys.indexOf(mk);
+  var y = +mk.slice(0, 4), m = +mk.slice(5, 7), dim = new Date(y, m, 0).getDate();
+  var monthLabel = function(k){ return new Date(+k.slice(0, 4), +k.slice(5, 7) - 1, 1).toLocaleDateString(undefined, { month: 'long', year: 'numeric' }); };
+  var tanks = state.tanks.filter(function(t){ return graphTankActive(t, mk); });
+  var tot = { refills: 0, pending: 0, done: 0 }, refillOnly = false;
+  var cols = tanks.map(function(t){
+    var md = graphTankMonth(t, mk);
+    tot.refills += md.stats.refills; tot.pending += md.stats.pending; tot.done += md.stats.done;
+    if (!isIncomeTank(t)) refillOnly = true;
+    var boxes = '';
+    for (var d = 1; d <= 31; d++) {
+      var c = md.days[d] || {}, bg = 'transparent', fg = C.inkSoft, border = C.line, shadow = '';
+      var rc = c.refill === 'pending' ? GRAPH_COLORS.pending : c.refill === 'done' ? GRAPH_COLORS.done : c.refill === 'none' ? '#94A3B8' : null;
+      if (rc && c.paid) { bg = 'linear-gradient(135deg,'+rc+' 50%,'+GRAPH_COLORS.paid+' 50%)'; fg = '#fff'; shadow = 'text-shadow:0 0 3px rgba(0,0,0,.65);'; border = 'transparent'; }
+      else if (c.paid) { bg = GRAPH_COLORS.paid; fg = '#fff'; border = 'transparent'; }
+      else if (rc) { bg = rc; fg = c.refill === 'pending' ? '#3A2E00' : '#fff'; border = 'transparent'; }
+      var tip = d + ' ' + monthLabel(mk) + [c.refillTip, c.paid].filter(Boolean).map(function(s){ return ' — ' + s; }).join('');
+      boxes += '<div title="'+esc(tip)+'" style="height:24px;display:flex;align-items:center;justify-content:center;border:1px solid '+border+';border-radius:5px;font-size:11px;font-weight:700;background:'+bg+';color:'+fg+';'+shadow+(d > dim ? 'opacity:.25;' : '')+'">'+d+'</div>';
+    }
+    return '<div style="flex:0 0 46px"><div title="'+esc(t.name)+'" style="height:28px;overflow:hidden;font-size:10px;line-height:13px;font-weight:600;text-align:center;word-break:break-word;color:'+C.ink+'">'+esc(t.name)+'</div>' +
+      '<div style="display:flex;flex-direction:column;gap:3px;background:'+C.paper+';border-radius:10px;padding:4px">'+boxes+'</div></div>';
+  }).join('');
+  var btn = 'width:40px;height:40px;flex-shrink:0;border-radius:10px;border:1px solid '+C.line+';background:'+C.surface+';color:'+C.ink+';font-size:20px;font-weight:700;';
+  var opts = keys.slice().reverse().map(function(k){ return '<option value="'+k+'"'+(k === mk ? ' selected' : '')+'>'+esc(monthLabel(k))+'</option>'; }).join('');
   return '<div class="card">' +
-    '<div class="serif" style="font-weight:600;font-size:17px;margin-bottom:4px">Income share per tank</div>' +
-    '<div style="font-size:12px;color:'+C.inkSoft+';margin-bottom:10px">All-time income collected, tank by tank.</div>' +
-    '<div style="display:flex;justify-content:center">'+svg+'</div>' +
-    '<div style="display:flex;flex-wrap:wrap;gap:8px 16px;margin-top:14px;border-top:1px solid '+C.line+';padding-top:12px">'+legend+'</div>' +
+    '<div class="serif" style="font-weight:600;font-size:17px;margin-bottom:4px">Orders &amp; collections</div>' +
+    '<div style="font-size:12px;color:'+C.inkSoft+';margin-bottom:10px">One bar per water point, days 1–31 from top to bottom.</div>' +
+    '<div style="display:flex;gap:8px;align-items:center;margin-bottom:10px">' +
+      '<button data-action="graph-month-step" data-step="-1" style="'+btn+(idx <= 0 ? 'opacity:.35;' : '')+'" aria-label="Previous month">‹</button>' +
+      '<select id="graph-month-select" style="flex:1;height:40px;border-radius:10px;border:1px solid '+C.line+';background:'+C.surface+';color:'+C.ink+';font-size:14px;font-weight:600;padding:0 10px">'+opts+'</select>' +
+      '<button data-action="graph-month-step" data-step="1" style="'+btn+(idx >= keys.length - 1 ? 'opacity:.35;' : '')+'" aria-label="Next month">›</button>' +
+    '</div>' +
+    '<div style="font-size:12.5px;color:'+C.ink+';margin-bottom:10px"><b>'+tanks.length+'</b> water point'+(tanks.length === 1 ? '' : 's')+' · <b>'+tot.refills+'</b> refill'+(tot.refills === 1 ? '' : 's')+' · <b>'+tot.pending+'</b> awaiting collection · <b>'+tot.done+'</b> collected</div>' +
+    '<div style="display:flex;flex-wrap:wrap;gap:6px 14px;margin-bottom:12px">' +
+      graphSwatch(GRAPH_COLORS.pending, 'Refilled, not yet collected') + graphSwatch(GRAPH_COLORS.done, 'Refilled, collected') + graphSwatch(GRAPH_COLORS.paid, 'Collection done on this day') +
+      (refillOnly ? graphSwatch('#94A3B8', 'Refill-only tank') : '') +
+    '</div>' +
+    (tanks.length ? '<div style="overflow-x:auto;padding-bottom:4px"><div style="display:flex;gap:6px;min-width:min-content">'+cols+'</div></div>'
+      : '<div style="text-align:center;font-size:13px;color:'+C.inkSoft+';padding:20px">No water points were operating in this month.</div>') +
+    '<div style="font-size:11px;color:'+C.inkSoft+';margin-top:8px">A box split blue/purple (or yellow/purple) means the refill and the collection were on the same day. Tap or hover a box for details.</div>' +
     '</div>';
 }
 
@@ -3734,6 +3823,10 @@ document.addEventListener('click', function(e){
   }
 
   if (action === 'set-tab') { ui.drawerOpen = false; switchTab(el.getAttribute('data-tab')); }
+  else if (action === 'graph-month-step') {
+    var gk = graphMonthKeys(), gi = gk.indexOf(ui.graphMonth || gk[gk.length-1]) + parseInt(el.getAttribute('data-step'), 10);
+    if (gi >= 0 && gi < gk.length) { ui.graphMonth = gk[gi]; render(); }
+  }
   else if (action === 'sign-out') { auth.signOut(); }
   else if (action === 'wa-send') { sendWaReminder(el.getAttribute('data-loan')); render(); }
   else if (action === 'toggle-drawer') { ui.drawerOpen = !ui.drawerOpen; render(); }
@@ -4214,6 +4307,7 @@ document.addEventListener('input', function(e){
 });
 
 document.addEventListener('change', function(e){
+  if (e.target.id === 'graph-month-select') { ui.graphMonth = e.target.value; render(); }
   if (e.target.id === 'f-tank') {
     ui.logTankId = e.target.value;
     if (ui.logMode === 'collect') render();
